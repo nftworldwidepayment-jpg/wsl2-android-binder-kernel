@@ -1,0 +1,137 @@
+name: Build WSL2 Kernel with Android Binder
+
+on:
+  schedule:
+    # Check for new Microsoft WSL2 kernel releases daily at 06:00 UTC
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      kernel_tag:
+        description: 'Microsoft WSL2-Linux-Kernel tag to build (e.g. linux-msft-wsl-6.6.123.2). Leave blank to build latest.'
+        required: false
+        default: ''
+
+jobs:
+  check-and-build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Get target kernel tag
+        id: get-tag
+        run: |
+          if [ -n "${{ github.event.inputs.kernel_tag }}" ]; then
+            TARGET_TAG="${{ github.event.inputs.kernel_tag }}"
+            echo "Using manually specified tag: $TARGET_TAG"
+          else
+            TARGET_TAG=$(curl -s https://api.github.com/repos/microsoft/WSL2-Linux-Kernel/releases/latest | jq -r '.tag_name')
+            echo "Latest Microsoft tag: $TARGET_TAG"
+          fi
+          echo "target_tag=$TARGET_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Check if we already built this tag
+        id: check-existing
+        run: |
+          RELEASE_TAG="${{ steps.get-tag.outputs.target_tag }}-binder"
+          EXISTS=$(curl -s -o /dev/null -w "%{http_code}" \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            "https://api.github.com/repos/${{ github.repository }}/releases/tags/$RELEASE_TAG")
+          if [ "$EXISTS" = "200" ]; then
+            echo "Release $RELEASE_TAG already exists, skipping build."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Release $RELEASE_TAG not found, proceeding with build."
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Install build dependencies
+        if: steps.check-existing.outputs.skip == 'false'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential flex bison libssl-dev libelf-dev \
+            bc dwarves pahole git
+
+      - name: Clone Microsoft WSL2-Linux-Kernel at target tag
+        if: steps.check-existing.outputs.skip == 'false'
+        run: |
+          git clone --depth=1 \
+            --branch "${{ steps.get-tag.outputs.target_tag }}" \
+            https://github.com/microsoft/WSL2-Linux-Kernel.git \
+            kernel-src
+
+      - name: Apply Android binder config
+        if: steps.check-existing.outputs.skip == 'false'
+        working-directory: kernel-src
+        run: |
+          # Copy the Microsoft WSL2 base config
+          cp Microsoft/config-wsl .config
+
+          # Enable Android binder IPC driver
+          echo 'CONFIG_ANDROID_BINDER_IPC=y' >> .config
+
+          # Enable binderfs (virtual filesystem for binder devices)
+          echo 'CONFIG_ANDROID_BINDERFS=y' >> .config
+
+          # Set the binder device names Waydroid expects
+          echo 'CONFIG_ANDROID_BINDER_DEVICES="binder,hwbinder,vndbinder"' >> .config
+
+          # Resolve any config dependencies automatically (non-interactive)
+          make olddefconfig
+
+          # Confirm binder settings made it in
+          grep -E "BINDER|BINDERFS" .config
+
+      - name: Build kernel
+        if: steps.check-existing.outputs.skip == 'false'
+        working-directory: kernel-src
+        run: |
+          make -j$(nproc) KCONFIG_CONFIG=.config
+
+      - name: Create GitHub release with bzImage
+        if: steps.check-existing.outputs.skip == 'false'
+        working-directory: kernel-src
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RELEASE_TAG="${{ steps.check-existing.outputs.release_tag }}"
+          MSFT_TAG="${{ steps.get-tag.outputs.target_tag }}"
+
+          # Create the versioned release
+          gh release create "$RELEASE_TAG" \
+            arch/x86/boot/bzImage \
+            --repo "${{ github.repository }}" \
+            --title "WSL2 Kernel $MSFT_TAG + Android Binder" \
+            --notes "Built from Microsoft tag \`$MSFT_TAG\` with Android binder support for Waydroid.
+
+          **Binder config applied:**
+          \`\`\`
+          CONFIG_ANDROID_BINDER_IPC=y
+          CONFIG_ANDROID_BINDERFS=y
+          CONFIG_ANDROID_BINDER_DEVICES=\"binder,hwbinder,vndbinder\"
+          \`\`\`
+
+          **Installation:**
+          1. Download \`bzImage\` from this release
+          2. Save to \`C:\\Users\\YourName\\wsl-kernel\\bzImage\`
+          3. Add to \`C:\\Users\\YourName\\.wslconfig\`:
+             \`\`\`ini
+             [wsl2]
+             kernel=C:\\\\Users\\\\YourName\\\\wsl-kernel\\\\bzImage
+             \`\`\`
+          4. Run \`wsl --shutdown\` then relaunch
+          5. Verify: \`ls /dev/binder\`"
+
+          # Update the 'latest' release to point to this build
+          # Delete existing latest release if present, then recreate
+          gh release delete latest --repo "${{ github.repository }}" --yes 2>/dev/null || true
+          gh release create latest \
+            arch/x86/boot/bzImage \
+            --repo "${{ github.repository }}" \
+            --title "Latest: WSL2 Kernel $MSFT_TAG + Android Binder" \
+            --notes "This release always tracks the most recent build. See versioned releases for history.
+
+          **Currently built from:** \`$MSFT_TAG\`" \
+            --latest
