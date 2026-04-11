@@ -10,6 +10,11 @@ on:
         description: 'Microsoft WSL2-Linux-Kernel tag to build (e.g. linux-msft-wsl-6.6.123.2). Leave blank to build latest.'
         required: false
         default: ''
+      force_rebuild:
+        description: 'Force rebuild even if a release for this tag already exists'
+        required: false
+        default: 'false'
+        type: boolean
 
 jobs:
   check-and-build:
@@ -37,7 +42,10 @@ jobs:
           EXISTS=$(curl -s -o /dev/null -w "%{http_code}" \
             -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
             "https://api.github.com/repos/${{ github.repository }}/releases/tags/$RELEASE_TAG")
-          if [ "$EXISTS" = "200" ]; then
+          if [ "${{ github.event.inputs.force_rebuild }}" = "true" ]; then
+            echo "Force rebuild requested, proceeding regardless of existing release."
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          elif [ "$EXISTS" = "200" ]; then
             echo "Release $RELEASE_TAG already exists, skipping build."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
@@ -62,35 +70,109 @@ jobs:
             https://github.com/microsoft/WSL2-Linux-Kernel.git \
             kernel-src
 
-      - name: Apply Android binder config
+      - name: Apply Waydroid kernel config
         if: steps.check-existing.outputs.skip == 'false'
         working-directory: kernel-src
         run: |
-          # Copy the Microsoft WSL2 base config
+          # Start from the Microsoft WSL2 base config
           cp Microsoft/config-wsl .config
 
-          # Enable Android binder IPC driver
-          echo 'CONFIG_ANDROID_BINDER_IPC=y' >> .config
+          # --- Android binder ---
+          # Core binder IPC driver (required)
+          scripts/config --enable CONFIG_ANDROID_BINDER_IPC
+          # binderfs: virtual filesystem that creates binder device nodes
+          scripts/config --enable CONFIG_ANDROID_BINDERFS
+          # Legacy named binder char devices Waydroid expects at /dev/binder etc.
+          scripts/config --set-str CONFIG_ANDROID_BINDER_DEVICES "binder,hwbinder,vndbinder"
 
-          # Enable binderfs (virtual filesystem for binder devices)
-          echo 'CONFIG_ANDROID_BINDERFS=y' >> .config
+          # --- Shared memory ---
+          # ashmem: Android shared memory; present in Microsoft's tree as a staging driver.
+          # Replaced by memfd in mainline 5.18+ but Waydroid still uses it.
+          scripts/config --enable CONFIG_STAGING
+          scripts/config --enable CONFIG_ASHMEM
 
-          # Set the binder device names Waydroid expects
-          echo 'CONFIG_ANDROID_BINDER_DEVICES="binder,hwbinder,vndbinder"' >> .config
+          # --- Bridge networking (needed for waydroid0 virtual NIC) ---
+          # Bridge must be built-in (=y), not a module, so it is available at container start
+          # before the module loader has run. The Microsoft base has this as =m which breaks
+          # waydroid-net.sh with "Unknown device type."
+          scripts/config --enable CONFIG_BRIDGE
+          scripts/config --enable CONFIG_BRIDGE_IGMP_SNOOPING
+          scripts/config --enable CONFIG_BRIDGE_VLAN_FILTERING
+          scripts/config --enable CONFIG_STP
 
-          # Resolve any config dependencies automatically (non-interactive)
+          # Dummy NIC driver — waydroid-net.sh falls back to this if bridge fails
+          # Same issue as BRIDGE: must be =y not =m
+          scripts/config --enable CONFIG_DUMMY
+
+          # TUN/TAP — used by LXC networking and VPN passthrough
+          scripts/config --enable CONFIG_TUN
+
+          # Virtual Ethernet pairs — used by LXC for container network isolation
+          scripts/config --enable CONFIG_VETH
+
+          # --- NAT and connection tracking (needed for internet access inside Waydroid) ---
+          scripts/config --enable CONFIG_NF_CONNTRACK
+          scripts/config --enable CONFIG_NF_NAT
+          scripts/config --enable CONFIG_NF_DEFRAG_IPV4
+          scripts/config --enable CONFIG_NF_DEFRAG_IPV6
+          scripts/config --enable CONFIG_IP_NF_IPTABLES
+          scripts/config --enable CONFIG_IP_NF_FILTER
+          scripts/config --enable CONFIG_IP_NF_NAT
+          scripts/config --enable CONFIG_IP_NF_MANGLE
+          scripts/config --enable CONFIG_NETFILTER_XT_TARGET_MASQUERADE
+
+          # --- Pressure Stall Information ---
+          # Required by Android's low memory killer daemon (lmkd). Without this,
+          # the Android system will OOM kill aggressively or fail to start services.
+          scripts/config --enable CONFIG_PSI
+          scripts/config --set-val CONFIG_PSI_DEFAULT_DISABLED 0
+
+          # --- cgroups (LXC container isolation) ---
+          scripts/config --enable CONFIG_MEMCG
+          scripts/config --enable CONFIG_MEMCG_SWAP
+          scripts/config --enable CONFIG_CGROUP_BPF
+          scripts/config --enable CONFIG_CPUSETS
+
+          # --- Loop device (Waydroid mounts Android images via loop) ---
+          # Must be built-in so images can be mounted before module loader runs
+          scripts/config --enable CONFIG_BLK_DEV_LOOP
+
+          # --- eBPF (prevents crashes when uninstalling Android apps) ---
+          scripts/config --enable CONFIG_BPF_SYSCALL
+
+          # Resolve any dependency chain automatically (non-interactive)
           make olddefconfig
 
-          # Confirm binder settings made it in
-          grep -E "BINDER|BINDERFS" .config
+          # Print a summary of all the configs we care about so the build log confirms them
+          echo "=== Waydroid config summary ==="
+          grep -E "CONFIG_ANDROID_BINDER|CONFIG_ANDROID_BINDERFS|CONFIG_ASHMEM|CONFIG_BRIDGE[^_]|CONFIG_DUMMY[^_C]|CONFIG_TUN[^_]|CONFIG_VETH|CONFIG_PSI[^_]|CONFIG_NF_NAT|CONFIG_BLK_DEV_LOOP|CONFIG_BPF_SYSCALL|CONFIG_MEMCG[^_]" .config || true
 
-      - name: Build kernel
+      - name: Build kernel and modules
         if: steps.check-existing.outputs.skip == 'false'
         working-directory: kernel-src
         run: |
           make -j$(nproc) KCONFIG_CONFIG=.config
+          make -j$(nproc) modules KCONFIG_CONFIG=.config
 
-      - name: Create GitHub release with bzImage
+      - name: Install modules to staging directory
+        if: steps.check-existing.outputs.skip == 'false'
+        working-directory: kernel-src
+        run: |
+          mkdir -p ../modules-staging
+          make modules_install INSTALL_MOD_PATH=../modules-staging KCONFIG_CONFIG=.config
+
+          # Remove the build/source symlinks — they point to the CI runner path and are useless on the target machine
+          find ../modules-staging -type l -name build -delete
+          find ../modules-staging -type l -name source -delete
+
+      - name: Package modules as tar.gz
+        if: steps.check-existing.outputs.skip == 'false'
+        run: |
+          KERNEL_VERSION=$(ls modules-staging/lib/modules/)
+          echo "kernel_version=$KERNEL_VERSION" >> "$GITHUB_ENV"
+          tar -czf modules.tar.gz -C modules-staging/lib/modules "$KERNEL_VERSION"
+
+      - name: Create GitHub release with bzImage and modules
         if: steps.check-existing.outputs.skip == 'false'
         working-directory: kernel-src
         env:
@@ -98,37 +180,72 @@ jobs:
         run: |
           RELEASE_TAG="${{ steps.check-existing.outputs.release_tag }}"
           MSFT_TAG="${{ steps.get-tag.outputs.target_tag }}"
+          KVER="${{ env.kernel_version }}"
+
+          # Delete existing versioned release if force rebuilding (avoids "already exists" error)
+          gh release delete "$RELEASE_TAG" --repo "${{ github.repository }}" --yes 2>/dev/null || true
 
           # Create the versioned release
           gh release create "$RELEASE_TAG" \
             arch/x86/boot/bzImage \
+            ../modules.tar.gz \
             --repo "${{ github.repository }}" \
             --title "WSL2 Kernel $MSFT_TAG + Android Binder" \
             --notes "Built from Microsoft tag \`$MSFT_TAG\` with Android binder support for Waydroid.
 
-          **Binder config applied:**
+          **Config changes over Microsoft base:**
           \`\`\`
+          # Android binder
           CONFIG_ANDROID_BINDER_IPC=y
           CONFIG_ANDROID_BINDERFS=y
-          CONFIG_ANDROID_BINDER_DEVICES=\"binder,hwbinder,vndbinder\"
+          CONFIG_ANDROID_BINDER_DEVICES="binder,hwbinder,vndbinder"
+          CONFIG_ASHMEM=y
+
+          # Networking (built-in so waydroid-net.sh can create waydroid0)
+          CONFIG_BRIDGE=y
+          CONFIG_DUMMY=y
+          CONFIG_TUN=y
+          CONFIG_VETH=y
+          CONFIG_NF_CONNTRACK=y
+          CONFIG_NF_NAT=y
+          CONFIG_IP_NF_NAT=y
+          CONFIG_NETFILTER_XT_TARGET_MASQUERADE=y
+
+          # Android low memory killer + container support
+          CONFIG_PSI=y
+          CONFIG_MEMCG=y
+          CONFIG_CGROUP_BPF=y
+          CONFIG_BLK_DEV_LOOP=y
+          CONFIG_BPF_SYSCALL=y
           \`\`\`
 
           **Installation:**
-          1. Download \`bzImage\` from this release
-          2. Save to \`C:\\Users\\YourName\\wsl-kernel\\bzImage\`
+          1. Download \`bzImage\` and \`modules.tar.gz\` from this release
+          2. Save \`bzImage\` somewhere stable, e.g. \`C:\\Users\\YourName\\wsl-kernel\\bzImage\`
           3. Add to \`C:\\Users\\YourName\\.wslconfig\`:
              \`\`\`ini
              [wsl2]
              kernel=C:\\\\Users\\\\YourName\\\\wsl-kernel\\\\bzImage
              \`\`\`
-          4. Run \`wsl --shutdown\` then relaunch
-          5. Verify: \`ls /dev/binder\`"
+          4. Run \`wsl --shutdown\` then relaunch your distro
+          5. Install the kernel modules inside WSL:
+             \`\`\`bash
+             sudo tar -xzf modules.tar.gz -C /lib/modules/
+             sudo depmod -a
+             \`\`\`
+          6. Verify binder and networking modules load:
+             \`\`\`bash
+             sudo modprobe bridge
+             sudo modprobe dummy
+             ls /dev/binder
+             \`\`\`"
 
           # Update the 'latest' release to point to this build
           # Delete existing latest release if present, then recreate
           gh release delete latest --repo "${{ github.repository }}" --yes 2>/dev/null || true
           gh release create latest \
             arch/x86/boot/bzImage \
+            ../modules.tar.gz \
             --repo "${{ github.repository }}" \
             --title "Latest: WSL2 Kernel $MSFT_TAG + Android Binder" \
             --notes "This release always tracks the most recent build. See versioned releases for history.

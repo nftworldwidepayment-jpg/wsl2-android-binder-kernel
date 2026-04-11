@@ -16,15 +16,25 @@ Everything else is stock Microsoft WSL2 kernel config.
 
 ## Installation
 
-1. Download `bzImage` from the [latest release](../../releases/tag/latest)
-2. Save it somewhere stable, e.g. `C:\Users\YourName\wsl-kernel\bzImage`
+1. Download `bzImage` and `modules.tar.gz` from the [latest release](../../releases/tag/latest)
+2. Save `bzImage` somewhere stable, e.g. `C:\Users\YourName\wsl-kernel\bzImage`
 3. Add to `C:\Users\YourName\.wslconfig`:
    ```ini
    [wsl2]
    kernel=C:\\Users\\YourName\\wsl-kernel\\bzImage
    ```
 4. Run `wsl --shutdown` then relaunch your distro
-5. Verify binder is present: `ls /dev/binder`
+5. Install kernel modules inside WSL (needed for networking and binder):
+   ```bash
+   sudo tar -xzf modules.tar.gz -C /lib/modules/
+   sudo depmod -a
+   ```
+6. Verify modules load and binder is present:
+   ```bash
+   sudo modprobe bridge
+   sudo modprobe dummy
+   ls /dev/binder
+   ```
 
 ## Builds
 
