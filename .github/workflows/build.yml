@@ -140,6 +140,11 @@ jobs:
           # --- eBPF (prevents crashes when uninstalling Android apps) ---
           scripts/config --enable CONFIG_BPF_SYSCALL
 
+          # --- DMA-BUF heaps (required for Redroid hardware video encoding / scrcpy H.264) ---
+          scripts/config --enable CONFIG_DMABUF_HEAPS
+          scripts/config --enable CONFIG_DMABUF_HEAPS_SYSTEM
+          scripts/config --enable CONFIG_UDMABUF
+
           # Resolve any dependency chain automatically (non-interactive)
           make olddefconfig
 
