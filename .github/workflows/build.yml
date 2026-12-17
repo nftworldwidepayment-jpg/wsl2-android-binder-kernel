@@ -145,6 +145,9 @@ jobs:
           scripts/config --enable CONFIG_DMABUF_HEAPS_SYSTEM
           scripts/config --enable CONFIG_UDMABUF
 
+          # Disable -Werror to avoid build failures with newer GCC (Ubuntu runner)
+          scripts/config --disable CONFIG_WERROR
+
           # Resolve any dependency chain automatically (non-interactive)
           make olddefconfig
 
@@ -156,8 +159,8 @@ jobs:
         if: steps.check-existing.outputs.skip == 'false'
         working-directory: kernel-src
         run: |
-          make -j$(nproc) KCONFIG_CONFIG=.config
-          make -j$(nproc) modules KCONFIG_CONFIG=.config
+          make -j$(nproc) KCONFIG_CONFIG=.config WERROR=0
+          make -j$(nproc) modules KCONFIG_CONFIG=.config WERROR=0
 
       - name: Install modules to staging directory
         if: steps.check-existing.outputs.skip == 'false'
