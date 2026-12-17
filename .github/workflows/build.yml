@@ -148,6 +148,9 @@ jobs:
           # Disable -Werror to avoid build failures with newer GCC (Ubuntu runner)
           scripts/config --disable CONFIG_WERROR
 
+          # Netfilter addrtype match — required by Docker bridge networking (iptables -m addrtype)
+          scripts/config --enable CONFIG_NETFILTER_XT_MATCH_ADDRTYPE
+
           # Resolve any dependency chain automatically (non-interactive)
           make olddefconfig
 
@@ -159,8 +162,8 @@ jobs:
         if: steps.check-existing.outputs.skip == 'false'
         working-directory: kernel-src
         run: |
-          make -j$(nproc) KCONFIG_CONFIG=.config WERROR=0
-          make -j$(nproc) modules KCONFIG_CONFIG=.config WERROR=0
+          make -j$(nproc) KCONFIG_CONFIG=.config WERROR=0 HOSTCFLAGS="-Wno-error -Wno-discarded-qualifiers"
+          make -j$(nproc) modules KCONFIG_CONFIG=.config WERROR=0 HOSTCFLAGS="-Wno-error -Wno-discarded-qualifiers"
 
       - name: Install modules to staging directory
         if: steps.check-existing.outputs.skip == 'false'
